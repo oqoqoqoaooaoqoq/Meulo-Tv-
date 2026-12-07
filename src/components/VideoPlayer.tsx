@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import Hls from 'hls.js';
-import * as dashjs from 'dashjs';
 import mpegts from 'mpegts.js';
 import {
   Play,
@@ -30,7 +29,57 @@ import { QUALITY_TIERS } from '../types/iptv';
 import { applyCorsProxy } from '../utils/streamRepair';
 import { detectStreamFormat } from '../utils/m3uParser';
 
+interface DashPlayerInstance {
+  extend: (name: string, factory: () => unknown, override?: boolean) => void;
+  updateSettings: (settings: Record<string, unknown>) => void;
+  on: (event: string, cb: () => void) => void;
+  initialize: (view: HTMLVideoElement, source: string, autoPlay: boolean) => void;
+  reset: () => void;
+}
+
+interface DashJsGlobal {
+  MediaPlayer: {
+    (): { create: () => DashPlayerInstance };
+    events: { ERROR: string };
+  };
+}
+
+let dashJsLoaderPromise: Promise<DashJsGlobal> | null = null;
+
+function loadDashJs(): Promise<DashJsGlobal> {
+  const existing = (window as unknown as { dashjs?: DashJsGlobal }).dashjs;
+  if (existing) return Promise.resolve(existing);
+  if (dashJsLoaderPromise) return dashJsLoaderPromise;
+
+  dashJsLoaderPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.all.min.js';
+    script.async = true;
+    script.onload = () => {
+      const loaded = (window as unknown as { dashjs?: DashJsGlobal }).dashjs;
+      if (loaded) resolve(loaded);
+      else reject(new Error('MPEG-DASH runtime unavailable'));
+    };
+    script.onerror = () => reject(new Error('Failed to load MPEG-DASH player'));
+    document.head.appendChild(script);
+  });
+  return dashJsLoaderPromise;
+}
+
 type PlaybackStage = 'primary' | 'xtream-hls' | 'transcode-smart' | 'transcode-all';
+
+function toXtreamHlsUrl(url: string): string {
+  if (/\.ts(\?.*)?$/i.test(url)) {
+    return url.replace(/\.ts(\?.*)?$/i, '.m3u8$1');
+  }
+  if (/([?&]output=)ts\b/i.test(url)) {
+    return url.replace(/([?&]output=)ts\b/i, '$1m3u8');
+  }
+  if (/\/(?:[^/]+\/){2,4}\d+(?:\?.*)?$/i.test(url)) {
+    return url.replace(/(\/\d+)(\?.*)?$/i, '$1.m3u8$2');
+  }
+  return url;
+}
 
 interface VideoPlayerProps {
   channel: Channel | null;
@@ -85,7 +134,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
-  const dashRef = useRef<dashjs.MediaPlayerClass | null>(null);
+  const dashRef = useRef<DashPlayerInstance | null>(null);
   const mpegtsRef = useRef<mpegts.Player | null>(null);
   const activeHlsSessionIdRef = useRef<string | null>(null);
 
@@ -117,19 +166,44 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [reloadNonce, setReloadNonce] = useState(0);
   const [isRecording, setIsRecording] = useState(false);
   const [recordSeconds, setRecordSeconds] = useState(0);
-  const [stage, setStage] = useState<PlaybackStage>('primary');
+  const isSafariBrowser =
+    typeof navigator !== 'undefined' &&
+    ((/AppleWebKit/i.test(navigator.userAgent) &&
+      !/Chrome|CriOS|Chromium|Edg|OPR|Android/i.test(navigator.userAgent)) ||
+      /iPhone|iPad|iPod/i.test(navigator.userAgent));
+
+  const computeInitialStage = useCallback(
+    (ch: Channel | null, mode: CodecFixMode): PlaybackStage => {
+      const isTsChannel = Boolean(
+        ch && (ch.format === 'mpegts' || detectStreamFormat(ch.url) === 'mpegts')
+      );
+      if (mode === 'all-codec' || mode === 'h264-compat') {
+        return 'transcode-all';
+      }
+      if (mode === 'smart' || mode === 'audio-fix') {
+        return 'transcode-smart';
+      }
+      if (mode === 'auto' && isSafariBrowser && isTsChannel && ch) {
+        return toXtreamHlsUrl(ch.url) !== ch.url ? 'xtream-hls' : 'transcode-smart';
+      }
+      return 'primary';
+    },
+    [isSafariBrowser]
+  );
+
+  const stageKey = `${channel?.id ?? ''}|${channel?.url ?? ''}|${channel?.format ?? ''}|${codecFixMode}`;
+
+  const [stageState, setStageState] = useState<{ key: string; stage: PlaybackStage }>(() => ({
+    key: stageKey,
+    stage: computeInitialStage(channel, codecFixMode),
+  }));
+  const stage = stageState.key === stageKey ? stageState.stage : computeInitialStage(channel, codecFixMode);
   const [stageNotice, setStageNotice] = useState<string | null>(null);
   const [stats, setStats] = useState<VideoStats>({
     resolutionLabel: 'Auto',
     codecLabel: 'HLS',
     levelsCount: 0,
   });
-
-  const isSafariBrowser =
-    typeof navigator !== 'undefined' &&
-    ((/AppleWebKit/i.test(navigator.userAgent) &&
-      !/Chrome|CriOS|Chromium|Edg|OPR|Android/i.test(navigator.userAgent)) ||
-      /iPhone|iPad|iPod/i.test(navigator.userAgent));
 
   const activeTier: QualityTier =
     QUALITY_TIERS.find((t) => t.id === qualityTier) || QUALITY_TIERS[0];
@@ -146,14 +220,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       wallTime: Date.now(),
       stableSince: 0,
     };
-    if (codecFixMode === 'all-codec' || codecFixMode === 'h264-compat') {
-      setStage('transcode-all');
-    } else if (codecFixMode === 'smart' || codecFixMode === 'audio-fix' || (codecFixMode === 'auto' && isSafariBrowser)) {
-      setStage('transcode-smart');
-    } else {
-      setStage('primary');
-    }
-  }, [channel?.id, channel?.url, codecFixMode]);
+    setStageState({
+      key: stageKey,
+      stage: computeInitialStage(channel, codecFixMode),
+    });
+  }, [stageKey, channel, codecFixMode, computeInitialStage]);
 
   const advanceFallbackStage = useCallback(
     (reasonMsg: string) => {
@@ -162,45 +233,49 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       if (codecFixMode === 'off') {
         setIsBuffering(false);
-        setErrorText(reasonMsg);
+        setErrorText(
+          reasonMsg ||
+            'Channel stream offline, region-blocked, or requires CORS proxy. Try Repair M3U8.'
+        );
         return;
       }
 
-      setStage((prev) => {
+      setStageState((prevState) => {
+        const prev = prevState.key === stageKey ? prevState.stage : computeInitialStage(channel, codecFixMode);
         if (prev === 'primary') {
-          if (channel && (/\.ts(\?.*)?$/i.test(channel.url) || /output=ts/i.test(channel.url))) {
-            setStageNotice('Trying HLS (.m3u8) stream variant…');
-            return 'xtream-hls';
+          if (channel && toXtreamHlsUrl(channel.url) !== channel.url) {
+            setStageNotice('Trying Safari HLS (.m3u8) stream variant…');
+            return { key: stageKey, stage: 'xtream-hls' };
           }
-          setStageNotice('Auto-fixing codec for Safari & TV compatibility…');
-          return 'transcode-smart';
+          setStageNotice('Switching to Safari HLS Compatibility Mode…');
+          return { key: stageKey, stage: 'transcode-smart' };
         }
         if (prev === 'xtream-hls') {
-          setStageNotice('Auto-fixing codec for Safari & TV compatibility…');
-          return 'transcode-smart';
+          setStageNotice('Switching to Safari HLS Compatibility Mode…');
+          return { key: stageKey, stage: 'transcode-smart' };
         }
         if (prev === 'transcode-smart') {
-          setStageNotice('Switching to Full All-Codec HLS Transcode (H.264 + AAC)…');
-          return 'transcode-all';
+          setStageNotice('Switching to All-Codec HLS Transcode (H.264 + AAC)…');
+          return { key: stageKey, stage: 'transcode-all' };
         }
         setIsBuffering(false);
         setErrorText(
           reasonMsg ||
-            'Channel unavailable, region-blocked, or unsupported source. Try Fix Codec or another channel.'
+            'Channel unavailable, region-blocked, or unsupported source. Try Repair M3U8 or another channel.'
         );
-        return prev;
+        return { key: stageKey, stage: prev };
       });
     },
-    [channel, codecFixMode]
+    [channel, codecFixMode, stageKey, computeInitialStage]
   );
 
   const handlePlaybackFailure = useCallback(
     (reasonMsg: string) => {
-      // If this stream WAS playing fine and then dropped/froze minutes later,
-      // reconnect on the exact same working mode first instead of failing or downgrading!
-      if (hasPlayedOnStageRef.current && autoReconnectCountRef.current < 5) {
+      // If this stream WAS playing fine and then dropped/froze,
+      // reconnect briefly on the working mode before falling back
+      if (hasPlayedOnStageRef.current && autoReconnectCountRef.current < 2) {
         autoReconnectCountRef.current += 1;
-        setStageNotice(`Reconnecting live stream (${autoReconnectCountRef.current}/5)…`);
+        setStageNotice(`Reconnecting live stream (${autoReconnectCountRef.current}/2)…`);
         setIsBuffering(true);
         lastProgressRef.current.wallTime = Date.now();
         lastProgressRef.current.stableSince = 0;
@@ -249,7 +324,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       if (videoRef.current) {
         videoRef.current.pause();
         videoRef.current.removeAttribute('src');
-        videoRef.current.load();
       }
     } catch {
       // Ignore reset error
@@ -259,7 +333,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   // Load stream whenever channel, stage, CORS settings, anti-lag, or reloadNonce changes
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !channel) return;
+    if (!video || !channel || stageState.key !== stageKey) return;
 
     let cancelled = false;
     const abortCtrl = new AbortController();
@@ -271,19 +345,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     lastProgressRef.current.stableSince = 0;
 
     const isTranscodeStage = stage === 'transcode-smart' || stage === 'transcode-all';
+    const isMpegTsSource =
+      channel.format === 'mpegts' || detectStreamFormat(channel.url) === 'mpegts';
     const rawSourceUrl =
-      stage === 'xtream-hls'
-        ? channel.url
-            .replace(/\.ts(\?.*)?$/i, '.m3u8$1')
-            .replace(/([?&]output=)ts\b/i, '$1m3u8')
+      stage === 'xtream-hls' || (isSafariBrowser && isMpegTsSource)
+        ? toXtreamHlsUrl(channel.url)
         : channel.url;
 
     const detected =
       stage === 'xtream-hls'
         ? 'hls'
-        : channel.format === 'auto'
-          ? detectStreamFormat(rawSourceUrl)
-          : channel.format;
+        : isSafariBrowser && isMpegTsSource && rawSourceUrl !== channel.url
+          ? 'hls'
+          : channel.format === 'auto'
+            ? detectStreamFormat(rawSourceUrl)
+            : channel.format;
 
     const effectiveUrl = applyCorsProxy(
       rawSourceUrl,
@@ -338,16 +414,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           enableWorker: true,
           lowLatencyMode: false,
           liveSyncDurationCount: 3,
-          liveMaxLatencyDurationCount: 10,
+          liveMaxLatencyDurationCount: 15,
           liveDurationInfinity: true,
-          backBufferLength: 15,
-          maxBufferLength: antiLagMode ? 45 : 25,
-          maxMaxBufferLength: antiLagMode ? 90 : 50,
-          maxBufferHole: antiLagMode ? 1.5 : 0.8,
-          nudgeMaxRetry: antiLagMode ? 12 : 5,
-          fragLoadingMaxRetry: antiLagMode ? 8 : 5,
-          manifestLoadingMaxRetry: antiLagMode ? 6 : 4,
-          levelLoadingMaxRetry: antiLagMode ? 6 : 4,
+          backBufferLength: 30,
+          maxBufferLength: 60,
+          maxMaxBufferLength: 120,
+          maxBufferHole: 2.0,
+          nudgeMaxRetry: 20,
+          fragLoadingMaxRetry: 12,
+          manifestLoadingMaxRetry: 10,
+          levelLoadingMaxRetry: 10,
+          fragLoadingRetryDelay: 1000,
+          manifestLoadingRetryDelay: 1000,
           xhrSetup: (xhr, reqUrl) => {
             if (allowCorsRewrite && corsSettings.enabled && corsSettings.universalMode) {
               const proxied = applyCorsProxy(
@@ -408,17 +486,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }
 
           if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-            if (networkRetries < 2) {
+            if (networkRetries < 3) {
               networkRetries += 1;
               setIsBuffering(true);
-              setStageNotice(`Reconnecting stream (${networkRetries}/2)…`);
+              setStageNotice(`Reconnecting live stream (${networkRetries}/3)…`);
               setTimeout(() => {
                 if (!cancelled && hlsRef.current === hls) {
                   hls.startLoad(-1);
                 }
               }, 1200);
             } else {
-              handlePlaybackFailure('Network stream interrupted — reconnecting…');
+              handlePlaybackFailure('Network stream interrupted — switching compatibility mode…');
             }
           } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
             if (mediaRetries === 0) {
@@ -544,46 +622,55 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         }
 
         setStats({ resolutionLabel: activeTier.label, codecLabel: 'MPEG-DASH', levelsCount: 0 });
-        const player = dashjs.MediaPlayer().create();
-        dashRef.current = player;
+        void loadDashJs()
+          .then((dashjsLib) => {
+            if (cancelled) return;
+            const player = dashjsLib.MediaPlayer().create();
+            dashRef.current = player;
 
-        if (corsSettings.enabled && corsSettings.universalMode) {
-          player.extend(
-            'RequestModifier',
-            () => ({
-              modifyRequestURL: (reqUrl: string) =>
-                applyCorsProxy(
-                  reqUrl,
-                  true,
-                  corsSettings.proxyPrefix,
-                  true
-                ),
-            }),
-            true
-          );
-        }
+            if (corsSettings.enabled && corsSettings.universalMode) {
+              player.extend(
+                'RequestModifier',
+                () => ({
+                  modifyRequestURL: (reqUrl: string) =>
+                    applyCorsProxy(
+                      reqUrl,
+                      true,
+                      corsSettings.proxyPrefix,
+                      true
+                    ),
+                }),
+                true
+              );
+            }
 
-        player.updateSettings({
-          streaming: {
-            buffer: {
-              fastSwitchEnabled: true,
-              bufferTimeAtTopQuality: antiLagMode ? 60 : 20,
-              bufferTimeAtTopQualityLongForm: antiLagMode ? 120 : 40,
-            },
-            abr: {
-              autoSwitchBitrate: { video: activeTier.id === 'auto', audio: true },
-              maxBitrate: {
-                video: activeTier.maxBitrateKbps > 0 ? activeTier.maxBitrateKbps : -1,
+            player.updateSettings({
+              streaming: {
+                buffer: {
+                  fastSwitchEnabled: true,
+                  bufferTimeAtTopQuality: antiLagMode ? 60 : 20,
+                  bufferTimeAtTopQualityLongForm: antiLagMode ? 120 : 40,
+                },
+                abr: {
+                  autoSwitchBitrate: { video: activeTier.id === 'auto', audio: true },
+                  maxBitrate: {
+                    video: activeTier.maxBitrateKbps > 0 ? activeTier.maxBitrateKbps : -1,
+                  },
+                },
               },
-            },
-          },
-        });
+            });
 
-        player.on(dashjs.MediaPlayer.events.ERROR, () => {
-          handlePlaybackFailure('MPEG-DASH playback interrupted. Reconnecting…');
-        });
+            player.on(dashjsLib.MediaPlayer.events.ERROR, () => {
+              handlePlaybackFailure('MPEG-DASH playback interrupted. Reconnecting…');
+            });
 
-        player.initialize(video, effectiveUrl, true);
+            player.initialize(video, effectiveUrl, true);
+          })
+          .catch(() => {
+            if (!cancelled) {
+              handlePlaybackFailure('MPEG-DASH player failed to load — switching to compatibility mode…');
+            }
+          });
       } else if (detected === 'mpegts') {
         // Safari MSE cannot play raw MPEG-TS reliably; escalate to Xtream HLS or Live HLS Transcode
         if (isSafariBrowser || !mpegts.getFeatureList().mseLivePlayback) {
@@ -651,7 +738,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       abortCtrl.abort();
       cleanupPlayers();
     };
-  }, [channel, stage, codecFixMode, corsSettings, antiLagMode, reloadNonce, isSafariBrowser, cleanupPlayers, advanceFallbackStage, handlePlaybackFailure]);
+  }, [channel, stage, stageState.key, stageKey, codecFixMode, corsSettings, antiLagMode, reloadNonce, isSafariBrowser, cleanupPlayers, advanceFallbackStage, handlePlaybackFailure]);
 
   // Apply quality changes smoothly without restarting the player
   useEffect(() => {
@@ -729,6 +816,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     };
     const onCanPlay = () => {
       setIsBuffering(false);
+      if (video.paused && !userPausedRef.current && channel) {
+        video.play().catch(() => {
+          video.muted = true;
+          setIsMuted(true);
+          setAutoMutedNotice(true);
+          video.play().catch(() => {});
+        });
+      }
     };
     const onTimeUpdate = () => {
       const now = Date.now();
@@ -747,12 +842,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     };
     const onEnded = () => {
       if (!userPausedRef.current && channel) {
-        handlePlaybackFailure('Live stream ended upstream — reconnecting…');
+        handlePlaybackFailure('Live stream ended upstream — switching mode…');
       }
     };
     const onError = () => {
       if (video.error && video.getAttribute('src')) {
-        handlePlaybackFailure('Playback stream interrupted — reconnecting…');
+        handlePlaybackFailure('Playback stream interrupted — switching mode…');
       }
     };
     const onVisibilityChange = () => {
@@ -770,6 +865,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     video.addEventListener('stalled', onStalled);
     video.addEventListener('playing', onPlaying);
     video.addEventListener('canplay', onCanPlay);
+    video.addEventListener('loadedmetadata', onCanPlay);
     video.addEventListener('timeupdate', onTimeUpdate);
     video.addEventListener('ended', onEnded);
     video.addEventListener('error', onError);
@@ -780,7 +876,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       if (!channel || errorText || userPausedRef.current || isFetchingSessionRef.current || document.hidden) return;
 
       if (video.ended) {
-        handlePlaybackFailure('Live stream ended upstream — reconnecting…');
+        handlePlaybackFailure('Live stream ended upstream — switching mode…');
         return;
       }
 
@@ -791,20 +887,20 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         video.play().catch(() => {});
       }
 
-      const nudgeThreshold = hasPlayedOnStageRef.current ? 10000 : 18000;
-      const reconnectThreshold = hasPlayedOnStageRef.current ? 18000 : 28000;
+      const nudgeThreshold = hasPlayedOnStageRef.current ? 12000 : 22000;
+      const reconnectThreshold = hasPlayedOnStageRef.current ? 24000 : 35000;
 
       if (stalledMs >= reconnectThreshold) {
         lastProgressRef.current.wallTime = now;
         lastProgressRef.current.stableSince = 0;
-        handlePlaybackFailure('Playback stalled upstream — reconnecting live stream…');
+        handlePlaybackFailure('Playback stalled upstream — switching compatibility mode…');
         return;
       }
 
-      if (stalledMs >= nudgeThreshold && now - lastNudgeAtRef.current > 6000) {
+      if (stalledMs >= nudgeThreshold && now - lastNudgeAtRef.current > 8000) {
         lastNudgeAtRef.current = now;
         setIsBuffering(true);
-        setStageNotice('Stream stalled — nudging live buffer…');
+        setStageNotice('Buffering live stream…');
         try {
           if (hlsRef.current) {
             hlsRef.current.startLoad(-1);
@@ -838,6 +934,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       video.removeEventListener('stalled', onStalled);
       video.removeEventListener('playing', onPlaying);
       video.removeEventListener('canplay', onCanPlay);
+      video.removeEventListener('loadedmetadata', onCanPlay);
       video.removeEventListener('timeupdate', onTimeUpdate);
       video.removeEventListener('ended', onEnded);
       video.removeEventListener('error', onError);
@@ -1023,7 +1120,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           backgroundMode ? 'opacity-30 blur-[2px] scale-105' : 'opacity-100'
         }`}
         playsInline
-        crossOrigin={isSameOriginVideo ? 'anonymous' : undefined}
+        crossOrigin={isSameOriginVideo && !isSafariBrowser ? 'anonymous' : undefined}
       />
 
       {/* Contrast Scrim */}
@@ -1111,13 +1208,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   autoReconnectCountRef.current = 0;
                   hasPlayedOnStageRef.current = false;
                   lastProgressRef.current.wallTime = Date.now();
-                  setStage(
-                    codecFixMode === 'all-codec' || codecFixMode === 'h264-compat'
-                      ? 'transcode-all'
-                      : codecFixMode === 'audio-fix'
-                        ? 'transcode-smart'
-                        : 'primary'
-                  );
+                  setStageState({
+                    key: stageKey,
+                    stage: computeInitialStage(channel, codecFixMode),
+                  });
                   setReloadNonce((n) => n + 1);
                 }}
                 className="px-3.5 py-2 rounded bg-white/10 hover:bg-white/20 text-xs font-medium text-white whitespace-nowrap shrink-0 transition-colors"

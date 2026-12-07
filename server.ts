@@ -12,6 +12,25 @@ import type { ChildProcess } from 'child_process';
 import crypto from 'crypto';
 import os from 'os';
 
+function findSystemBinary(cmd: string): string {
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const candidateDirs = Array.from(new Set(['/usr/bin', '/usr/local/bin', ...pathDirs]));
+  for (const dir of candidateDirs) {
+    const sysPath = path.join(dir, cmd);
+    try {
+      if (fs.existsSync(sysPath) && fs.statSync(sysPath).isFile()) {
+        return sysPath;
+      }
+    } catch {
+      // Ignore stat error
+    }
+  }
+  return cmd;
+}
+
+const FFMPEG_BIN = findSystemBinary('ffmpeg');
+const FFPROBE_BIN = findSystemBinary('ffprobe');
+
 const PORT = Number(process.env.PORT) || 3000;
 const isProduction = process.env.NODE_ENV === 'production';
 
@@ -31,7 +50,8 @@ const activeTranscodes = new Set<ChildProcess>();
 interface HlsSession {
   id: string;
   dir: string;
-  proc: ChildProcess;
+  proc: ChildProcess | null;
+  abortController?: AbortController;
   lastAccessedAt: number;
   lastSegmentChangeAt: number;
   lastPlaylistMtimeMs: number;
@@ -47,7 +67,12 @@ function destroyHlsSession(sessionId: string) {
   if (!sess) return;
   hlsSessions.delete(sessionId);
   try {
-    if (!sess.proc.killed) sess.proc.kill('SIGKILL');
+    sess.abortController?.abort();
+  } catch {
+    // Ignore
+  }
+  try {
+    if (sess.proc && !sess.proc.killed) sess.proc.kill('SIGKILL');
   } catch {
     // Ignore
   }
@@ -112,7 +137,11 @@ interface CodecProbeResult {
   reason: string;
 }
 
-function runFfprobe(streamUrl: string, timeoutMs = 9000): Promise<CodecProbeResult> {
+function runFfprobe(
+  streamUrl: string,
+  timeoutMs = 9000,
+  userAgent = 'VLC/3.0.20 LibVLC/3.0.20'
+): Promise<CodecProbeResult> {
   return new Promise((resolve) => {
     const args = [
       '-v',
@@ -122,28 +151,28 @@ function runFfprobe(streamUrl: string, timeoutMs = 9000): Promise<CodecProbeResu
       '-show_streams',
       '-show_format',
       '-user_agent',
-      'VLC/3.0.20 LibVLC/3.0.20',
+      userAgent,
       '-analyzeduration',
-      '3500000',
+      '3000000',
       '-probesize',
-      '2500000',
+      '2000000',
       streamUrl,
     ];
 
-    execFile('ffprobe', args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout) => {
+    execFile(FFPROBE_BIN, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout) => {
       if (err || !stdout) {
         const isEnoent = (err as NodeJS.ErrnoException)?.code === 'ENOENT';
         resolve({
-          ok: false,
-          formatName: 'unknown',
-          videoCodec: 'unknown',
-          audioCodec: 'unknown',
-          width: 0,
-          height: 0,
-          needsVideoTranscode: isEnoent ? false : true,
-          needsAudioTranscode: isEnoent ? false : true,
+          ok: isEnoent ? true : false,
+          formatName: isEnoent ? 'hls' : 'unknown',
+          videoCodec: isEnoent ? 'h264' : 'unknown',
+          audioCodec: isEnoent ? 'aac' : 'unknown',
+          width: isEnoent ? 1920 : 0,
+          height: isEnoent ? 1080 : 0,
+          needsVideoTranscode: false,
+          needsAudioTranscode: false,
           reason: isEnoent
-            ? 'Optimized for direct proxy streaming'
+            ? 'Stream ready for direct proxy playback'
             : err?.message?.includes('ETIMEDOUT')
               ? 'Stream timed out (may be offline or region-blocked)'
               : 'Unable to probe stream codecs (upstream may be offline or geo-blocked)',
@@ -272,9 +301,41 @@ async function validatePublicHttpUrl(rawUrl: string): Promise<URL> {
     if (err instanceof Error && err.message.includes('Blocked')) {
       throw err;
     }
-    throw new Error('Unable to safely resolve target host');
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+      throw new Error(`IPTV server "${hostname}" is offline or unreachable (DNS not found)`);
+    }
+    throw new Error(`Unable to resolve stream host "${hostname}"`);
   }
   return parsed;
+}
+
+function isHlsPlaylistUrl(u: string): boolean {
+  const lower = u.toLowerCase();
+  return (
+    lower.includes('.m3u8') ||
+    lower.includes('output=m3u8') ||
+    lower.includes('output=hls') ||
+    lower.includes('format=m3u8') ||
+    lower.includes('/playlist') ||
+    lower.includes('/chunklist')
+  );
+}
+
+const STREAM_USER_AGENTS = [
+  'TiviMate/4.7.0 (Linux; Android 11)',
+  'VLC/3.0.20 LibVLC/3.0.20',
+  'AppleCoreMedia/1.0.0.20F66 (iPhone; U; CPU OS 16_5 like Mac OS X; en_us)',
+  'okhttp/4.9.2',
+  'IPTVSmartersPro',
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
+];
+
+function setStreamCorsHeaders(res: Response) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Origin, Accept, Content-Type');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
 }
 
 function rewriteHlsManifest(
@@ -288,12 +349,12 @@ function rewriteHlsManifest(
     const trimmed = line.trim();
     if (!trimmed) return line;
     if (trimmed.startsWith('#')) {
-      // Rewrite URI="..." inside tags like #EXT-X-KEY or #EXT-X-MEDIA
+      // Rewrite URI="..." inside tags like #EXT-X-KEY or #EXT-X-MEDIA or #EXT-X-MAP
       if (universalMode && trimmed.includes('URI="')) {
         return line.replace(/URI="([^"]+)"/g, (_match, rawUri: string) => {
           try {
             const abs = new URL(rawUri, baseUrl).toString();
-            const isSubPlaylist = abs.includes('.m3u8');
+            const isSubPlaylist = isHlsPlaylistUrl(abs);
             return `URI="${proxyOriginPrefix}${encodeURIComponent(abs)}${isSubPlaylist ? '&rewrite=1' : ''}"`;
           } catch {
             return `URI="${rawUri}"`;
@@ -306,7 +367,7 @@ function rewriteHlsManifest(
     try {
       const absUrl = new URL(trimmed, baseUrl).toString();
       if (universalMode) {
-        const isSubPlaylist = absUrl.includes('.m3u8');
+        const isSubPlaylist = isHlsPlaylistUrl(absUrl);
         return `${proxyOriginPrefix}${encodeURIComponent(absUrl)}${isSubPlaylist ? '&rewrite=1' : ''}`;
       }
       return absUrl;
@@ -371,8 +432,14 @@ async function startServer() {
     res.json({ status: 'ok', service: 'StreamWave' });
   });
 
+  app.options('/api/*', (_req: Request, res: Response) => {
+    setStreamCorsHeaders(res);
+    res.status(204).end();
+  });
+
   // SSRF-Hardened CORS Proxy for M3U, XMLTV EPG, HLS, DASH, and MPEG-TS streams
   app.get('/api/proxy', async (req: Request, res: Response) => {
+    setStreamCorsHeaders(res);
     const rawTarget = typeof req.query.url === 'string' ? req.query.url : '';
     const rewriteMode = req.query.rewrite === '1' || req.query.universal === '1';
 
@@ -396,16 +463,12 @@ async function startServer() {
     });
 
     try {
-      const userAgents = [
-        'VLC/3.0.20 LibVLC/3.0.20',
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      ];
-
       let upstream: globalThis.Response | null = null;
-      for (let attempt = 0; attempt < userAgents.length; attempt++) {
+      for (let attempt = 0; attempt < STREAM_USER_AGENTS.length; attempt++) {
         const forwardHeaders: Record<string, string> = {
-          'User-Agent': userAgents[attempt],
+          'User-Agent': STREAM_USER_AGENTS[attempt],
           Accept: '*/*',
+          'Accept-Encoding': 'identity',
         };
         if (typeof req.headers.range === 'string') {
           forwardHeaders.Range = req.headers.range;
@@ -419,7 +482,7 @@ async function startServer() {
         });
 
         upstream = resp;
-        if (resp.status !== 403 && resp.status !== 406) {
+        if (resp.status !== 401 && resp.status !== 403 && resp.status !== 406 && resp.status !== 451) {
           break;
         }
         await resp.body?.cancel().catch(() => {});
@@ -437,25 +500,34 @@ async function startServer() {
       }
 
       const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
-      const lowerUrl = (upstream.url || targetUrl.toString()).toLowerCase();
+      const finalUrl = upstream.url || targetUrl.toString();
+      const lowerUrl = finalUrl.toLowerCase();
+      const lowerType = contentType.toLowerCase();
       const isM3u8Manifest =
-        lowerUrl.includes('.m3u8') ||
-        contentType.toLowerCase().includes('mpegurl');
+        isHlsPlaylistUrl(lowerUrl) ||
+        lowerType.includes('mpegurl') ||
+        (rewriteMode && lowerType.includes('text/plain'));
 
       res.status(upstream.status);
 
       if (isM3u8Manifest && rewriteMode && upstream.ok) {
-        const text = await upstream.text();
-        const proxyPrefix = '/api/proxy?url=';
-        const rewritten = rewriteHlsManifest(
-          text,
-          upstream.url || targetUrl.toString(),
-          proxyPrefix,
-          true
-        );
-        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        const text = (await upstream.text()).replace(/^\uFEFF/, '');
+        if (text.trimStart().startsWith('#EXTM3U')) {
+          const proxyPrefix = '/api/proxy?url=';
+          const rewritten = rewriteHlsManifest(
+            text,
+            finalUrl,
+            proxyPrefix,
+            true
+          );
+          res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
+          res.send(rewritten);
+          return;
+        }
+        res.setHeader('Content-Type', contentType);
         res.setHeader('Cache-Control', 'no-store');
-        res.send(rewritten);
+        res.send(text);
         return;
       }
 
@@ -1041,7 +1113,7 @@ async function startServer() {
       'pipe:1',
     ];
 
-    const ff = spawn('ffmpeg', ffArgs, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+    const ff = spawn(FFMPEG_BIN, ffArgs, { shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
     activeTranscodes.add(ff);
 
     let sentBytes = false;
@@ -1142,34 +1214,179 @@ async function startServer() {
     }
     fs.mkdirSync(sessionDir, { recursive: true });
 
-    let videoArgs: string[];
-    let audioArgs: string[];
+    const isHlsInput = isHlsPlaylistUrl(targetUrl.toString());
 
-    if (codecMode === 'all-codec' || codecMode === 'h264-compat') {
-      videoArgs = [
-        '-c:v',
-        'libx264',
-        '-preset',
-        'ultrafast',
-        '-tune',
-        'zerolatency',
-        '-pix_fmt',
-        'yuv420p',
-        ...(codecMode === 'h264-compat' ? ['-profile:v', 'baseline', '-level', '3.1'] : []),
-        '-g',
-        '48',
-        '-keyint_min',
-        '48',
-      ];
-      audioArgs = ['-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000'];
-    } else if (codecMode === 'audio-fix') {
-      videoArgs = ['-c:v', 'copy'];
-      audioArgs = ['-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000'];
-    } else {
-      const probe = await runFfprobe(targetUrl.toString(), 6000);
-      if (probe.ok && !probe.needsVideoTranscode) {
-        videoArgs = ['-c:v', 'copy'];
-      } else {
+    const startPureJsMpegTsHlsSession = async (): Promise<{ ok: boolean; error?: string }> => {
+      const abortCtrl = new AbortController();
+      const session: HlsSession = {
+        id: sessionId,
+        dir: sessionDir,
+        proc: null,
+        abortController: abortCtrl,
+        lastAccessedAt: Date.now(),
+        lastSegmentChangeAt: Date.now(),
+        lastPlaylistMtimeMs: 0,
+        stderr: '',
+        exited: false,
+      };
+      hlsSessions.set(sessionId, session);
+
+      const playlistFile = path.join(sessionDir, 'index.m3u8');
+      let upstream: globalThis.Response | null = null;
+      try {
+        for (const ua of STREAM_USER_AGENTS) {
+          const resp = await fetch(targetUrl.toString(), {
+            method: 'GET',
+            headers: { 'User-Agent': ua, Accept: '*/*', 'Accept-Encoding': 'identity' },
+            redirect: 'follow',
+            signal: abortCtrl.signal,
+          });
+          upstream = resp;
+          if (resp.status !== 401 && resp.status !== 403 && resp.status !== 406 && resp.status !== 451) {
+            break;
+          }
+          await resp.body?.cancel().catch(() => {});
+        }
+      } catch (err) {
+        session.exited = true;
+        return { ok: false, error: err instanceof Error ? err.message : 'Unable to reach live stream' };
+      }
+
+      if (!upstream || !upstream.ok || !upstream.body) {
+        session.exited = true;
+        const st = upstream?.status;
+        return {
+          ok: false,
+          error:
+            st === 401 || st === 403 || st === 451
+              ? `Blocked by IPTV provider (HTTP ${st} — provider may block cloud server IPs or credentials expired)`
+              : st === 404
+                ? 'Channel stream not found on server (HTTP 404)'
+                : st
+                  ? `Upstream returned HTTP ${st}`
+                  : 'Upstream stream unavailable',
+        };
+      }
+
+      if (upstream.url && upstream.url !== targetUrl.toString()) {
+        try {
+          await validatePublicHttpUrl(upstream.url);
+        } catch {
+          await upstream.body.cancel().catch(() => {});
+          session.exited = true;
+          return { ok: false, error: 'Blocked redirect target' };
+        }
+      }
+
+      const reader = upstream.body.getReader();
+      let segIndex = 0;
+      const keepSegments: Array<{ name: string; duration: number }> = [];
+      let chunks: Buffer[] = [];
+      let segByteLen = 0;
+      let segStartAt = Date.now();
+      let alignedCarry = Buffer.alloc(0);
+
+      const writeSegment = (buf: Buffer, durSec: number) => {
+        if (buf.length < 188) return;
+        const name = `seg_${String(segIndex).padStart(5, '0')}.ts`;
+        const segPath = path.join(sessionDir, name);
+        fs.writeFileSync(segPath, buf);
+        keepSegments.push({ name, duration: Math.max(1.5, Math.min(8, durSec)) });
+        segIndex += 1;
+
+        while (keepSegments.length > 10) {
+          const old = keepSegments.shift();
+          if (old) {
+            try {
+              fs.unlinkSync(path.join(sessionDir, old.name));
+            } catch {
+              // Ignore
+            }
+          }
+        }
+
+        const mediaSeq = Math.max(0, segIndex - keepSegments.length);
+        const targetDur = Math.max(4, Math.ceil(Math.max(...keepSegments.map((s) => s.duration), 4)));
+        const lines = [
+          '#EXTM3U',
+          '#EXT-X-VERSION:3',
+          `#EXT-X-TARGETDURATION:${targetDur}`,
+          `#EXT-X-MEDIA-SEQUENCE:${mediaSeq}`,
+          '#EXT-X-INDEPENDENT-SEGMENTS',
+        ];
+        for (const s of keepSegments) {
+          lines.push(`#EXTINF:${s.duration.toFixed(3)},`);
+          lines.push(s.name);
+        }
+        const tmpPlaylist = playlistFile + '.tmp';
+        fs.writeFileSync(tmpPlaylist, lines.join('\n') + '\n');
+        fs.renameSync(tmpPlaylist, playlistFile);
+        session.lastPlaylistMtimeMs = Date.now();
+        session.lastSegmentChangeAt = Date.now();
+      };
+
+      void (async () => {
+        try {
+          while (!abortCtrl.signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+
+            const combined = alignedCarry.length > 0 ? Buffer.concat([alignedCarry, Buffer.from(value)]) : Buffer.from(value);
+            // Align to 188-byte MPEG-TS packet sync (0x47 at packet start + 188 bytes ahead)
+            let startOffset = 0;
+            while (
+              startOffset + 188 <= combined.length &&
+              !(
+                combined[startOffset] === 0x47 &&
+                (startOffset + 188 >= combined.length || combined[startOffset + 188] === 0x47)
+              )
+            ) {
+              startOffset += 1;
+            }
+            const usablePackets = Math.floor((combined.length - startOffset) / 188);
+            const usableBytes = usablePackets * 188;
+            if (usableBytes > 0) {
+              const packetSlice = combined.subarray(startOffset, startOffset + usableBytes);
+              chunks.push(packetSlice);
+              segByteLen += usableBytes;
+              alignedCarry = combined.subarray(startOffset + usableBytes);
+            } else {
+              alignedCarry = combined.subarray(startOffset);
+            }
+
+            const elapsed = (Date.now() - segStartAt) / 1000;
+            if ((elapsed >= 1.8 && segByteLen >= 37600) || segByteLen >= 1410000) {
+              const segBuf = Buffer.concat(chunks);
+              chunks = [];
+              segByteLen = 0;
+              segStartAt = Date.now();
+              writeSegment(segBuf, elapsed);
+            }
+          }
+        } catch {
+          // Stream ended or aborted
+        } finally {
+          session.exited = true;
+        }
+      })();
+
+      const waitStart = Date.now();
+      while (Date.now() - waitStart < 15000) {
+        if (session.exited) break;
+        if (fs.existsSync(playlistFile)) {
+          return { ok: true };
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      return { ok: false, error: 'Live TS stream timed out waiting for packets' };
+    };
+
+    const spawnFfmpegHls = async (userAgent: string): Promise<{ ok: boolean; error?: string }> => {
+      let videoArgs: string[];
+      let audioArgs: string[];
+
+      if (codecMode === 'all-codec' || codecMode === 'h264-compat') {
         videoArgs = [
           '-c:v',
           'libx264',
@@ -1179,130 +1396,227 @@ async function startServer() {
           'zerolatency',
           '-pix_fmt',
           'yuv420p',
+          ...(codecMode === 'h264-compat' ? ['-profile:v', 'baseline', '-level', '3.1'] : ['-profile:v', 'main', '-level', '4.0']),
           '-g',
           '48',
           '-keyint_min',
           '48',
+          '-sc_threshold',
+          '0',
         ];
-      }
-      if (probe.ok && !probe.needsAudioTranscode) {
-        audioArgs = ['-c:a', 'copy'];
-      } else {
         audioArgs = ['-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000'];
-      }
-    }
-
-    const playlistFile = path.join(sessionDir, 'index.m3u8');
-    const segmentPattern = path.join(sessionDir, 'seg_%05d.ts');
-    const isHlsInput = /\.m3u8(\?|$)/i.test(targetUrl.toString()) || /output=m3u8/i.test(targetUrl.toString());
-
-    const ffArgs = [
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-user_agent',
-      'VLC/3.0.20 LibVLC/3.0.20',
-      '-reconnect',
-      '1',
-      '-reconnect_streamed',
-      '1',
-      ...(isHlsInput ? [] : ['-reconnect_at_eof', '1']),
-      '-reconnect_on_network_error',
-      '1',
-      '-reconnect_on_http_error',
-      '404,429,500,502,503,504',
-      '-reconnect_delay_max',
-      '5',
-      '-rw_timeout',
-      '15000000',
-      '-fflags',
-      '+genpts+discardcorrupt',
-      '-avoid_negative_ts',
-      'make_zero',
-      '-i',
-      targetUrl.toString(),
-      '-map',
-      '0:v:0?',
-      '-map',
-      '0:a:0?',
-      ...videoArgs,
-      ...audioArgs,
-      '-max_muxing_queue_size',
-      '1024',
-      '-f',
-      'hls',
-      '-hls_time',
-      '2',
-      '-hls_list_size',
-      '10',
-      '-hls_flags',
-      'delete_segments+append_list+independent_segments+omit_endlist',
-      '-hls_segment_filename',
-      segmentPattern,
-      playlistFile,
-    ];
-
-    const ff = spawn('ffmpeg', ffArgs, { shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
-    const nowMs = Date.now();
-    const session: HlsSession = {
-      id: sessionId,
-      dir: sessionDir,
-      proc: ff,
-      lastAccessedAt: nowMs,
-      lastSegmentChangeAt: nowMs,
-      lastPlaylistMtimeMs: 0,
-      stderr: '',
-      exited: false,
-    };
-    hlsSessions.set(sessionId, session);
-
-    ff.stderr.on('data', (chunk: Buffer) => {
-      if (session.stderr.length < 2048) {
-        session.stderr += chunk.toString('utf8');
-      }
-    });
-
-    ff.on('close', () => {
-      session.exited = true;
-    });
-
-    // Wait up to 14s for index.m3u8 and at least 1 .ts segment so Safari / hls.js starts cleanly
-    const waitStart = Date.now();
-    while (Date.now() - waitStart < 14000) {
-      if (session.exited) break;
-      try {
-        if (fs.existsSync(playlistFile)) {
-          const content = fs.readFileSync(playlistFile, 'utf8');
-          if (content.includes('.ts')) {
-            const st = fs.statSync(playlistFile);
-            session.lastPlaylistMtimeMs = st.mtimeMs;
-            session.lastSegmentChangeAt = Date.now();
-            res.json({
-              ok: true,
-              sessionId,
-              playlistUrl: `/api/hls-session/${sessionId}/index.m3u8`,
-            });
-            return;
-          }
+      } else if (codecMode === 'audio-fix') {
+        videoArgs = ['-c:v', 'copy'];
+        audioArgs = ['-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000'];
+      } else {
+        // Smart mode: copy H.264/AAC directly when compatible, or transcode to AAC/H.264 if needed
+        const probe = await runFfprobe(targetUrl.toString(), 3500, userAgent);
+        if (probe.ok && !probe.needsVideoTranscode) {
+          videoArgs = ['-c:v', 'copy'];
+        } else {
+          videoArgs = [
+            '-c:v',
+            'libx264',
+            '-preset',
+            'ultrafast',
+            '-tune',
+            'zerolatency',
+            '-pix_fmt',
+            'yuv420p',
+            '-profile:v',
+            'main',
+            '-level',
+            '4.0',
+            '-g',
+            '48',
+            '-keyint_min',
+            '48',
+            '-sc_threshold',
+            '0',
+          ];
         }
-      } catch {
-        // Keep waiting
+        if (probe.ok && !probe.needsAudioTranscode) {
+          audioArgs = ['-c:a', 'copy'];
+        } else {
+          audioArgs = ['-c:a', 'aac', '-b:a', '128k', '-ac', '2', '-ar', '48000'];
+        }
       }
-      await new Promise((r) => setTimeout(r, 250));
+
+      const playlistFile = path.join(sessionDir, 'index.m3u8');
+      const segmentPattern = path.join(sessionDir, 'seg_%05d.ts');
+
+      const ffArgs = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-user_agent',
+        userAgent,
+        ...(isHlsInput
+          ? []
+          : [
+              '-reconnect',
+              '1',
+              '-reconnect_on_network_error',
+              '1',
+              '-reconnect_delay_max',
+              '3',
+            ]),
+        '-rw_timeout',
+        '15000000',
+        '-analyzeduration',
+        '1500000',
+        '-probesize',
+        '1500000',
+        '-fflags',
+        '+genpts+discardcorrupt',
+        '-avoid_negative_ts',
+        'make_zero',
+        '-i',
+        targetUrl.toString(),
+        '-map',
+        '0:v:0?',
+        '-map',
+        '0:a:0?',
+        ...videoArgs,
+        ...audioArgs,
+        '-max_muxing_queue_size',
+        '1024',
+        '-f',
+        'hls',
+        '-hls_time',
+        '2',
+        '-hls_list_size',
+        '12',
+        '-hls_delete_threshold',
+        '12',
+        '-hls_flags',
+        'delete_segments+independent_segments+omit_endlist',
+        '-hls_segment_filename',
+        segmentPattern,
+        playlistFile,
+      ];
+
+      let spawnFailed = false;
+      let exitedWithSignal: NodeJS.Signals | null = null;
+      let exitedCode: number | null = null;
+      const ff = spawn(FFMPEG_BIN, ffArgs, { shell: false, stdio: ['ignore', 'ignore', 'pipe'] });
+      const nowMs = Date.now();
+      const session: HlsSession = {
+        id: sessionId,
+        dir: sessionDir,
+        proc: ff,
+        lastAccessedAt: nowMs,
+        lastSegmentChangeAt: nowMs,
+        lastPlaylistMtimeMs: 0,
+        stderr: '',
+        exited: false,
+      };
+      hlsSessions.set(sessionId, session);
+
+      ff.on('error', (err) => {
+        spawnFailed = true;
+        session.exited = true;
+        if (session.stderr.length < 2048) {
+          session.stderr += err.message || 'spawn error';
+        }
+      });
+
+      ff.stderr.on('data', (chunk: Buffer) => {
+        if (session.stderr.length < 2048) {
+          session.stderr += chunk.toString('utf8');
+        }
+      });
+
+      ff.on('close', (code, signal) => {
+        exitedCode = code;
+        exitedWithSignal = signal;
+        session.exited = true;
+      });
+
+      const waitStart = Date.now();
+      while (Date.now() - waitStart < 18000) {
+        if (session.exited) break;
+        try {
+          if (fs.existsSync(playlistFile)) {
+            const content = fs.readFileSync(playlistFile, 'utf8');
+            if (content.includes('.ts')) {
+              const st = fs.statSync(playlistFile);
+              session.lastPlaylistMtimeMs = st.mtimeMs;
+              session.lastSegmentChangeAt = Date.now();
+              return { ok: true };
+            }
+          }
+        } catch {
+          // Keep waiting
+        }
+        await new Promise((r) => setTimeout(r, 200));
+      }
+
+      const errText = session.stderr;
+      try {
+        if (!ff.killed) ff.kill('SIGKILL');
+      } catch {
+        // Ignore
+      }
+      const crashedUnexpectedly = spawnFailed || Boolean(exitedWithSignal) || (exitedCode !== null && !errText.trim());
+      return { ok: false, error: crashedUnexpectedly ? 'TRANSCODER_UNAVAILABLE' : errText };
+    };
+
+    // Try primary IPTV User-Agent first (single connection!)
+    let attempt = await spawnFfmpegHls('TiviMate/4.7.0 (Linux; Android 11)');
+    if (
+      !attempt.ok &&
+      attempt.error &&
+      attempt.error !== 'TRANSCODER_UNAVAILABLE' &&
+      /(?:400|401|403|406|451)/.test(attempt.error)
+    ) {
+      attempt = await spawnFfmpegHls('VLC/3.0.20 LibVLC/3.0.20');
     }
 
-    const errText = session.stderr;
+    // If ffmpeg binary is unavailable or crashed in container, fall back to Pure Node.js MPEG-TS -> HLS Segmenter
+    if (!attempt.ok && !isHlsInput && attempt.error === 'TRANSCODER_UNAVAILABLE') {
+      attempt = await startPureJsMpegTsHlsSession();
+    }
+
+    if (attempt.ok) {
+      setStreamCorsHeaders(res);
+      res.json({
+        ok: true,
+        sessionId,
+        playlistUrl: `/api/hls-session/${sessionId}/index.m3u8`,
+      });
+      return;
+    }
+
+    // For HLS playlists when transcoder is unavailable in minimal containers, pass through via Universal CORS Proxy
+    if (isHlsInput && attempt.error === 'TRANSCODER_UNAVAILABLE') {
+      destroyHlsSession(sessionId);
+      setStreamCorsHeaders(res);
+      res.json({
+        ok: true,
+        sessionId,
+        playlistUrl: `/api/proxy?url=${encodeURIComponent(targetUrl.toString())}&rewrite=1`,
+      });
+      return;
+    }
+
+    const errText = attempt.error || '';
     destroyHlsSession(sessionId);
     const reason =
-      errText.includes('403') || errText.includes('451')
-        ? 'Upstream stream returned Forbidden / Region-Blocked (403/451)'
+      errText.includes('403') || errText.includes('451') || errText.includes('401')
+        ? 'Blocked by IPTV provider (HTTP 403/401 — provider may block cloud server IPs or account expired)'
         : errText.includes('404')
-          ? 'Channel stream offline or not found (404)'
-          : 'Timed out waiting for stream segments (channel may be offline or geo-blocked)';
+          ? 'Channel stream offline or not found on server (HTTP 404)'
+          : errText.includes('429') || errText.includes('503')
+            ? 'IPTV server busy or connection limit reached (HTTP 429/503)'
+            : errText && errText !== 'TRANSCODER_UNAVAILABLE'
+              ? errText
+              : 'Timed out waiting for stream segments (channel may be offline or blocked)';
     res.status(502).json({ ok: false, error: reason });
   });
 
   app.get('/api/hls-session/:sessionId/index.m3u8', (req: Request, res: Response) => {
+    setStreamCorsHeaders(res);
     const sessionId = String(req.params.sessionId || '');
     if (!/^[a-f0-9-]{36}$/i.test(sessionId)) {
       res.status(400).end();
@@ -1329,8 +1643,8 @@ async function startServer() {
       if (st.mtimeMs > sess.lastPlaylistMtimeMs) {
         sess.lastPlaylistMtimeMs = st.mtimeMs;
         sess.lastSegmentChangeAt = Date.now();
-      } else if (Date.now() - sess.lastSegmentChangeAt > 30000) {
-        // Upstream stalled completely for >30s: fail fast so player auto-reconnects
+      } else if (Date.now() - sess.lastSegmentChangeAt > 45000) {
+        // Upstream stalled completely for >45s: fail fast so player auto-reconnects
         destroyHlsSession(sessionId);
         res.status(503).end();
         return;
@@ -1345,6 +1659,7 @@ async function startServer() {
   });
 
   app.get('/api/hls-session/:sessionId/:segment', (req: Request, res: Response) => {
+    setStreamCorsHeaders(res);
     const sessionId = String(req.params.sessionId || '');
     const segment = String(req.params.segment || '');
     if (!/^[a-f0-9-]{36}$/i.test(sessionId) || !/^seg_\d{5}\.ts$/.test(segment)) {

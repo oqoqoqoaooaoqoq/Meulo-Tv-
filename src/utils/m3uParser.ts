@@ -16,7 +16,7 @@ export function detectStreamFormat(url: string): StreamFormat {
     lower.includes('.ts?') ||
     lower.includes('/ts/') ||
     lower.includes('output=ts') ||
-    /\/(?:live\/)?[^/]+\/[^/]+\/\d+(?:\?.*)?$/i.test(url)
+    /\/(?:[^/]+\/){2,4}\d+(?:\?.*)?$/i.test(url)
   ) {
     return 'mpegts';
   }
