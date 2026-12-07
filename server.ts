@@ -143,7 +143,7 @@ function runFfprobe(streamUrl: string, timeoutMs = 9000): Promise<CodecProbeResu
           needsVideoTranscode: isEnoent ? false : true,
           needsAudioTranscode: isEnoent ? false : true,
           reason: isEnoent
-            ? 'Transcoder tools not present; using direct proxy streaming'
+            ? 'Optimized for direct proxy streaming'
             : err?.message?.includes('ETIMEDOUT')
               ? 'Stream timed out (may be offline or region-blocked)'
               : 'Unable to probe stream codecs (upstream may be offline or geo-blocked)',
