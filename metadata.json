@@ -1,0 +1,6 @@
+{
+  "name": "StreamWave",
+  "description": "Modern Smart TV & Web IPTV player featuring a full-width stretched EPG guide, Android TV D-Pad remote navigation, direct numeric channel tuning, DVR recording, voice control, and stream repair.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

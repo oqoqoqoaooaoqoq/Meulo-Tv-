@@ -1,0 +1,92 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --sw-bg: #0b0e14;
+    --sw-surface: #121722;
+    --sw-surface-elevated: #1b2333;
+    --sw-border: rgba(255, 255, 255, 0.09);
+    --sw-accent: #2d7ff9;
+    --sw-accent-soft: rgba(45, 127, 249, 0.22);
+    --sw-accent-glow: rgba(45, 127, 249, 0.45);
+    --sw-accent-text: #7cb3ff;
+    --sw-font-display: 'Outfit', system-ui, sans-serif;
+    --sw-font-sans: 'Plus Jakarta Sans', system-ui, sans-serif;
+    --sw-font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: var(--sw-bg);
+    font-family: var(--sw-font-sans);
+    color: #f8fafc;
+    letter-spacing: 0.005em;
+  }
+}
+
+.font-display {
+  font-family: var(--sw-font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--sw-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* TV Safe Area 2.5% overscan margin */
+.tv-safe-area {
+  width: 100vw;
+  height: 100vh;
+  padding: 2.2vh 2.2vw;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+/* Subtle TiviMate-style scrollbars inside EPG & group lists */
+.sw-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.sw-scroll::-webkit-scrollbar-track {
+  background: rgba(11, 14, 20, 0.55);
+}
+
+.sw-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 3px;
+}
+
+.sw-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.32);
+}
+
+/* Crisp Android TV / TiviMate D-Pad focus frame */
+[data-dpad-focused="true"] {
+  outline: 2px solid #ffffff;
+  outline-offset: 1px;
+  box-shadow: 0 0 0 3px var(--sw-accent), 0 10px 26px -6px var(--sw-accent-glow);
+  transform: scale(1.008);
+  z-index: 25;
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 140ms cubic-bezier(0.16, 1, 0.3, 1), outline-color 140ms ease;
+}
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
