@@ -1189,7 +1189,9 @@ export default function App() {
   const handleConfirmDigits = useCallback(() => {
     if (typedDigits) {
       commitTypedDigits(typedDigits);
+      return true;
     }
+    return false;
   }, [typedDigits, commitTypedDigits]);
 
   const handleChannelStep = useCallback(
@@ -1410,6 +1412,8 @@ export default function App() {
     onChannelUp: () => handleChannelStep(1),
     onChannelDown: () => handleChannelStep(-1),
     onPlayPause: () => setPlayPauseSignal((s) => s + 1),
+    onOpenSettings: () =>
+      setActiveModal((m) => (m === 'settings-theme' ? null : 'settings-theme')),
     onBack: () => {
       if (restorePrompt && !restoreBusy) {
         handleDismissRestorePrompt();
