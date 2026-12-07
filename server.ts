@@ -132,6 +132,7 @@ function runFfprobe(streamUrl: string, timeoutMs = 9000): Promise<CodecProbeResu
 
     execFile('ffprobe', args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (err, stdout) => {
       if (err || !stdout) {
+        const isEnoent = (err as NodeJS.ErrnoException)?.code === 'ENOENT';
         resolve({
           ok: false,
           formatName: 'unknown',
@@ -139,11 +140,13 @@ function runFfprobe(streamUrl: string, timeoutMs = 9000): Promise<CodecProbeResu
           audioCodec: 'unknown',
           width: 0,
           height: 0,
-          needsVideoTranscode: true,
-          needsAudioTranscode: true,
-          reason: err?.message?.includes('ETIMEDOUT')
-            ? 'Stream timed out (may be offline or region-blocked)'
-            : 'Unable to probe stream codecs (upstream may be offline or geo-blocked)',
+          needsVideoTranscode: isEnoent ? false : true,
+          needsAudioTranscode: isEnoent ? false : true,
+          reason: isEnoent
+            ? 'Transcoder tools not present; using direct proxy streaming'
+            : err?.message?.includes('ETIMEDOUT')
+              ? 'Stream timed out (may be offline or region-blocked)'
+              : 'Unable to probe stream codecs (upstream may be offline or geo-blocked)',
         });
         return;
       }

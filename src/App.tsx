@@ -152,7 +152,7 @@ export default function App() {
   );
   const [corsSettings, setCorsSettings] = useState<CorsSettings>(() =>
     loadJsonStorage<CorsSettings>(STORAGE_KEYS.cors, {
-      enabled: false,
+      enabled: true,
       universalMode: true,
       proxyPrefix: '/api/proxy?url=',
     })
@@ -404,7 +404,18 @@ export default function App() {
         }
         setSelectedGroup(savedGroup || 'All Channels');
         setStorageHydrated(true);
-        showToast(`Loaded ${savedChannels.length.toLocaleString()} channels`);
+        setRestorePrompt({
+          reason: 'restarted',
+          playlistUrl: effectivePlaylistUrl,
+          channelCount: savedChannels.length,
+          channelsSnapshot: savedChannels,
+          epgSnapshot: savedEpg || [],
+          activeChannelId: savedActiveId,
+          activeChannelNumber: savedActiveNum,
+          selectedGroup: savedGroup,
+          epgUrl: savedMeta?.epgUrl || '',
+          lastEpgUpdate: savedMeta?.lastEpgUpdate || null,
+        });
         return;
       }
 
@@ -1858,13 +1869,7 @@ export default function App() {
               return (
                 <div className="relative w-full h-full">
                   <VideoPlayer
-                    channel={
-                      restorePrompt?.reason === 'restarted'
-                        ? null
-                        : storageHydrated
-                          ? activeChannel
-                          : null
-                    }
+                    channel={storageHydrated ? activeChannel : null}
                     currentProgram={currentProgram}
                     nextProgram={nextProgram}
                     epgOffsetMinutes={epgOffsetMinutes}
@@ -1896,13 +1901,7 @@ export default function App() {
                 <div className="relative flex-1 min-h-0 flex flex-col gap-2.5 p-3">
                   <div className="absolute inset-0 z-0 opacity-40 pointer-events-none">
                     <VideoPlayer
-                      channel={
-                        restorePrompt?.reason === 'restarted'
-                          ? null
-                          : storageHydrated
-                            ? activeChannel
-                            : null
-                      }
+                      channel={storageHydrated ? activeChannel : null}
                       currentProgram={currentProgram}
                       nextProgram={nextProgram}
                       epgOffsetMinutes={epgOffsetMinutes}
@@ -1980,13 +1979,7 @@ export default function App() {
               return (
                 <div className="relative flex-1 min-h-0">
                   <VideoPlayer
-                    channel={
-                      restorePrompt?.reason === 'restarted'
-                        ? null
-                        : storageHydrated
-                          ? activeChannel
-                          : null
-                    }
+                    channel={storageHydrated ? activeChannel : null}
                     currentProgram={currentProgram}
                     nextProgram={nextProgram}
                     epgOffsetMinutes={epgOffsetMinutes}
@@ -2232,13 +2225,7 @@ export default function App() {
                   {/* Right: TiviMate Live TV Preview PiP Window */}
                   <div className="lg:col-span-5 h-full rounded-lg bg-[var(--sw-surface)] border border-[var(--sw-border)] overflow-hidden relative min-h-0">
                     <VideoPlayer
-                      channel={
-                        restorePrompt?.reason === 'restarted'
-                          ? null
-                          : storageHydrated
-                            ? activeChannel
-                            : null
-                      }
+                      channel={storageHydrated ? activeChannel : null}
                       currentProgram={currentProgram}
                       nextProgram={nextProgram}
                       epgOffsetMinutes={epgOffsetMinutes}
@@ -2246,7 +2233,7 @@ export default function App() {
                       antiLagMode={antiLagMode}
                       qualityTier={qualityTier}
                       codecFixMode={codecFixMode}
-                      backgroundMode={true}
+                      backgroundMode={false}
                       isFullscreen={false}
                       onToggleFullscreen={() => setIsFullscreen(true)}
                       onOpenQualityModal={() => setActiveModal('quality')}
