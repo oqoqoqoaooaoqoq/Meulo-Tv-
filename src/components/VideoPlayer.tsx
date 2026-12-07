@@ -148,7 +148,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     };
     if (codecFixMode === 'all-codec' || codecFixMode === 'h264-compat') {
       setStage('transcode-all');
-    } else if (codecFixMode === 'smart' || codecFixMode === 'audio-fix') {
+    } else if (codecFixMode === 'smart' || codecFixMode === 'audio-fix' || (codecFixMode === 'auto' && isSafariBrowser)) {
       setStage('transcode-smart');
     } else {
       setStage('primary');
