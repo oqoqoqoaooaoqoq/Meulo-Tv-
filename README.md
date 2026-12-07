@@ -16,25 +16,23 @@ MEULO TV is a feature-rich, modern Smart TV & Web IPTV player designed for live 
 
 This project is configured with **Capacitor** for Android APK generation and includes a GitHub Actions workflow to automatically build your APK.
 
-### Local APK Build Instructions
-1. Install dependencies:
+### Local APK Build Instructions (Requires Node 20/22 & JDK 21)
+1. Install dependencies and build the web app:
    ```bash
    npm install
-   ```
-2. Build the web app:
-   ```bash
    npm run build
    ```
-3. Initialize/Sync Capacitor Android:
+2. Install Capacitor v7 CLI/Android and sync assets:
    ```bash
+   npm install --no-save @capacitor/core@^7.4.3 @capacitor/cli@^7.4.3 @capacitor/android@^7.4.3
    npx cap add android
-   npx cap copy android
+   npx cap sync android
    ```
-4. Open Android Studio to build and export your APK:
+3. Build the Android Debug APK (or open in Android Studio with `npx cap open android`):
    ```bash
-   npx cap open android
+   cd android
+   ./gradlew assembleDebug
    ```
-   *(Or run `./gradlew assembleDebug` inside the `android` folder)*
 
 ---
 

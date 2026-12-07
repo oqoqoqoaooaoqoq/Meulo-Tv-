@@ -1,6 +1,6 @@
 {
   "name": "StreamWave",
-  "description": "Modern Smart TV & Web IPTV player featuring a full-width stretched EPG guide, Android TV D-Pad remote navigation, direct numeric channel tuning, DVR recording, voice control, and stream repair.",
+  "description": "Modern Smart TV & Web IPTV player featuring a full-width stretched EPG guide, Android TV D-Pad remote navigation, direct numeric channel tuning, DVR recording, voice control, and stream repair. Note: Live IPTV playback works best in Chromium-based browsers such as Yandex Browser (Safari is not supported for raw IPTV stream playback).",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

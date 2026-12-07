@@ -1,0 +1,12 @@
+{
+  "appId": "com.meulotv.iptv",
+  "appName": "MEULO TV",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "http",
+    "cleartext": true
+  },
+  "android": {
+    "allowMixedContent": true
+  }
+}

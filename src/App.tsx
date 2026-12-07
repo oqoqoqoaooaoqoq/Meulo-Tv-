@@ -36,7 +36,7 @@ import { THEMES } from './types/iptv';
 import { DEFAULT_CHANNELS, buildDefaultEpgPrograms } from './data/defaultPlaylist';
 import { parseM3UPlaylist } from './utils/m3uParser';
 import { formatOffsetLabel, getChannelPrograms, parseXmltv } from './utils/xmltvParser';
-import { applyCorsProxy } from './utils/streamRepair';
+import { applyCorsProxy, isCapacitorNative } from './utils/streamRepair';
 import {
   deleteChunkedArray,
   deleteLargeDataset,
@@ -152,7 +152,7 @@ export default function App() {
   );
   const [corsSettings, setCorsSettings] = useState<CorsSettings>(() =>
     loadJsonStorage<CorsSettings>(STORAGE_KEYS.cors, {
-      enabled: true,
+      enabled: !isCapacitorNative(),
       universalMode: true,
       proxyPrefix: '/api/proxy?url=',
     })
@@ -631,14 +631,25 @@ export default function App() {
       let detectedEpg: string | null = null;
       let jobId: string | null = null;
 
-      opts?.onProgress?.('Connecting to playlist server…');
-      const startRes = await fetch('/api/playlist/import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: clean }),
-      });
+      if (isCapacitorNative()) {
+        opts?.onProgress?.('Fetching playlist directly…');
+        const directRes = await fetch(clean);
+        if (!directRes.ok) {
+          throw new Error(`Unable to fetch playlist (HTTP ${directRes.status})`);
+        }
+        const text = await directRes.text();
+        const parsed = parseM3UPlaylist(text, clean);
+        loadedChannels = parsed.channels;
+        detectedEpg = parsed.detectedEpgUrl;
+      } else {
+        opts?.onProgress?.('Connecting to playlist server…');
+        const startRes = await fetch('/api/playlist/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: clean }),
+        });
 
-      const startContentType = startRes.headers.get('content-type') || '';
+        const startContentType = startRes.headers.get('content-type') || '';
       if (startRes.status === 404 || !startContentType.includes('application/json')) {
         const serverRes = await fetch('/api/playlist/fetch', {
           method: 'POST',
@@ -786,6 +797,7 @@ export default function App() {
           loadedChannels = parsed.channels;
           detectedEpg = parsed.detectedEpgUrl;
         }
+      }
       }
 
       if (loadedChannels.length === 0) {

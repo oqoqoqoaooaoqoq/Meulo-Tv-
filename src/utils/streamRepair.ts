@@ -24,6 +24,12 @@ export function stripExpiredTokens(urlStr: string): string {
   }
 }
 
+export function isCapacitorNative(): boolean {
+  if (typeof window === 'undefined') return false;
+  const cap = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
+  return Boolean(cap?.isNativePlatform?.());
+}
+
 export function applyCorsProxy(url: string, enabled: boolean, proxyPrefix: string, universalMode: boolean): string {
   if (!enabled || !url) return url;
   // Don't double-wrap if already proxied
@@ -31,6 +37,10 @@ export function applyCorsProxy(url: string, enabled: boolean, proxyPrefix: strin
     return url;
   }
   const prefix = proxyPrefix.trim() || '/api/proxy?url=';
+  // Inside a standalone Android APK without a local Node backend, play streams directly
+  if (isCapacitorNative() && prefix.startsWith('/')) {
+    return url;
+  }
   const encoded = encodeURIComponent(url);
   if (prefix.startsWith('/api/proxy')) {
     return `${prefix}${encoded}${universalMode ? '&rewrite=1' : ''}`;
